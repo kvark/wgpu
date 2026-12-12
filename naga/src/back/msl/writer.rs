@@ -69,6 +69,9 @@ pub(crate) const ARGUMENT_BUFFER_WRAPPER_STRUCT: &str = "NagaArgumentBufferWrapp
 pub(crate) const EXTERNAL_TEXTURE_WRAPPER_STRUCT: &str = "NagaExternalTextureWrapper";
 pub(crate) const COOPERATIVE_LOAD_FUNCTION: &str = "NagaCooperativeLoad";
 pub(crate) const COOPERATIVE_MULTIPLY_ADD_FUNCTION: &str = "NagaCooperativeMultiplyAdd";
+pub(crate) const COOPERATIVE_ADD_FUNCTION: &str = "NagaCooperativeAdd";
+pub(crate) const COOPERATIVE_SUBTRACT_FUNCTION: &str = "NagaCooperativeSubtract";
+pub(crate) const COOPERATIVE_SCALE_FUNCTION: &str = "NagaCooperativeScale";
 
 /// Write the Metal name for a Naga numeric type: scalar, vector, or matrix.
 ///
@@ -556,6 +559,12 @@ pub(super) enum WrappedFunction {
         intermediate: u32,
         ab_scalar: crate::Scalar,
         c_scalar: crate::Scalar,
+    },
+    CooperativeBinaryOp {
+        function: &'static str,
+        columns: u32,
+        rows: u32,
+        scalar: crate::Scalar,
     },
     RayQueryGetIntersection {
         committed: bool,
@@ -2434,7 +2443,25 @@ impl<W: Write> Writer<W> {
                     .scalar_kind()
                     .ok_or(Error::UnsupportedBinaryOp(op))?;
 
-                if op == crate::BinaryOperator::Divide
+                if let Some(cooperative) = CooperativeBinaryOp::new(
+                    op,
+                    context.resolve_type(left),
+                    context.resolve_type(right),
+                ) {
+                    if context.lang_version < (2, 3) {
+                        return Err(Error::UnsupportedCooperativeMatrix);
+                    }
+                    let (matrix, other) = if cooperative.matrix_on_right {
+                        (right, left)
+                    } else {
+                        (left, right)
+                    };
+                    write!(self.out, "{}(", cooperative.function)?;
+                    self.put_expression(matrix, context, true)?;
+                    write!(self.out, ", ")?;
+                    self.put_expression(other, context, true)?;
+                    write!(self.out, ")")?;
+                } else if op == crate::BinaryOperator::Divide
                     && (kind == crate::ScalarKind::Sint || kind == crate::ScalarKind::Uint)
                     && context.emit_int_div_checks
                 {
@@ -6069,6 +6096,9 @@ template <typename A>
         let expr_ty = func_ctx.resolve_type(expr, &module.types);
         let left_ty = func_ctx.resolve_type(left, &module.types);
         let right_ty = func_ctx.resolve_type(right, &module.types);
+        if let Some(cooperative) = CooperativeBinaryOp::new(op, left_ty, right_ty) {
+            return self.write_wrapped_cooperative_binary_op(cooperative);
+        }
         match (op, expr_ty.scalar_kind()) {
             // Signed integer division of TYPE_MIN / -1, or signed or
             // unsigned division by zero, gives an unspecified value in MSL.
@@ -6805,6 +6835,48 @@ template <typename A>
             "{l1}simdgroup_load(m, ptr, stride, {matrix_origin}, is_row_major);"
         )?;
         writeln!(self.out, "{l1}return m;")?;
+        writeln!(self.out, "}}")?;
+        writeln!(self.out)?;
+        Ok(())
+    }
+
+    /// Metal's `simdgroup_matrix` defines no element-wise operators: its `*`
+    /// is the matrix product. Its `thread_elements()` vector holds the
+    /// elements in the same layout for any two matrices of one type, so
+    /// arithmetic on it is element-wise.
+    fn write_wrapped_cooperative_binary_op(&mut self, op: CooperativeBinaryOp) -> BackendResult {
+        let wrapped = WrappedFunction::CooperativeBinaryOp {
+            function: op.function,
+            columns: op.columns,
+            rows: op.rows,
+            scalar: op.scalar,
+        };
+        if !self.wrapped_functions.insert(wrapped) {
+            return Ok(());
+        }
+        let scalar_name = op.scalar.to_msl_name();
+        let matrix = format!(
+            "{NAMESPACE}::simdgroup_{scalar_name}{}x{}",
+            op.columns, op.rows
+        );
+        let (other, expression) = match op.function {
+            COOPERATIVE_ADD_FUNCTION => {
+                (matrix.as_str(), "a.thread_elements() + b.thread_elements()")
+            }
+            COOPERATIVE_SUBTRACT_FUNCTION => {
+                (matrix.as_str(), "a.thread_elements() - b.thread_elements()")
+            }
+            _ => (scalar_name, "a.thread_elements() * b"),
+        };
+        writeln!(
+            self.out,
+            "{matrix} {}({matrix} a, {other} b) {{",
+            op.function
+        )?;
+        let l1 = back::Level(1);
+        writeln!(self.out, "{l1}{matrix} d;")?;
+        writeln!(self.out, "{l1}d.thread_elements() = {expression};")?;
+        writeln!(self.out, "{l1}return d;")?;
         writeln!(self.out, "}}")?;
         writeln!(self.out)?;
         Ok(())
@@ -8737,6 +8809,55 @@ impl crate::AtomicFunction {
             _ => Err(Error::FeatureNotImplemented(
                 "64-bit atomic operation other than min/max".to_string(),
             ))?,
+        })
+    }
+}
+
+/// A binary operation with a cooperative matrix operand, which Metal
+/// computes through a helper function.
+#[derive(Clone, Copy)]
+struct CooperativeBinaryOp {
+    function: &'static str,
+    columns: u32,
+    rows: u32,
+    scalar: crate::Scalar,
+    /// Scalar times matrix: the helper takes the matrix first.
+    matrix_on_right: bool,
+}
+
+impl CooperativeBinaryOp {
+    fn new(
+        op: crate::BinaryOperator,
+        left: &crate::TypeInner,
+        right: &crate::TypeInner,
+    ) -> Option<Self> {
+        use crate::{BinaryOperator as Bo, TypeInner as Ti};
+        let (matrix, matrix_on_right) = match (left, right) {
+            (&Ti::CooperativeMatrix { .. }, _) => (left, false),
+            (_, &Ti::CooperativeMatrix { .. }) => (right, true),
+            _ => return None,
+        };
+        let Ti::CooperativeMatrix {
+            columns,
+            rows,
+            scalar,
+            ..
+        } = *matrix
+        else {
+            unreachable!()
+        };
+        let function = match op {
+            Bo::Add => COOPERATIVE_ADD_FUNCTION,
+            Bo::Subtract => COOPERATIVE_SUBTRACT_FUNCTION,
+            Bo::Multiply => COOPERATIVE_SCALE_FUNCTION,
+            _ => return None,
+        };
+        Some(Self {
+            function,
+            columns,
+            rows,
+            scalar,
+            matrix_on_right,
         })
     }
 }

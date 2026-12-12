@@ -6,6 +6,17 @@ const ROW_STRIDE: usize = 12;
 
 pub fn all_tests(tests: &mut Vec<GpuTestInitializer>) {
     tests.push(COOPERATIVE_MATRIX_VECTOR_MEMORY);
+    tests.push(COOPERATIVE_MATRIX_ARITHMETIC);
+}
+
+fn supports_f32_8x8(adapter: &wgpu::Adapter) -> bool {
+    adapter.cooperative_matrix_properties().iter().any(|p| {
+        p.m_size == 8
+            && p.n_size == 8
+            && p.k_size == 8
+            && p.ab_type == wgpu::CooperativeScalarType::F32
+            && p.cr_type == wgpu::CooperativeScalarType::F32
+    })
 }
 
 #[apply(gpu_test!)]
@@ -16,13 +27,7 @@ static COOPERATIVE_MATRIX_VECTOR_MEMORY: GpuTestConfiguration = GpuTestConfigura
             .features(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX),
     )
     .run_async(|ctx| async move {
-        if !ctx.adapter.cooperative_matrix_properties().iter().any(|p| {
-            p.m_size == 8
-                && p.n_size == 8
-                && p.k_size == 8
-                && p.ab_type == wgpu::CooperativeScalarType::F32
-                && p.cr_type == wgpu::CooperativeScalarType::F32
-        }) {
+        if !supports_f32_8x8(&ctx.adapter) {
             return;
         }
 
@@ -117,4 +122,100 @@ static COOPERATIVE_MATRIX_VECTOR_MEMORY: GpuTestConfiguration = GpuTestConfigura
                 .unwrap();
             assert_eq!(receive.try_recv().unwrap(), expected, "vec{width}");
         }
+    });
+
+/// Sums, differences and scalar products of cooperative matrices are
+/// element-wise and exact: an infinite element stays in its place.
+#[apply(gpu_test!)]
+static COOPERATIVE_MATRIX_ARITHMETIC: GpuTestConfiguration = GpuTestConfiguration::new()
+    .parameters(
+        TestParameters::default()
+            .test_features_limits()
+            .features(wgpu::Features::EXPERIMENTAL_COOPERATIVE_MATRIX),
+    )
+    .run_async(|ctx| async move {
+        if !supports_f32_8x8(&ctx.adapter) {
+            return;
+        }
+        let shader = ctx
+            .device
+            .create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("cooperative arithmetic"),
+                source: wgpu::ShaderSource::Wgsl(
+                    include_str!("cooperative_matrix_arithmetic.wgsl").into(),
+                ),
+            });
+        let pipeline = ctx
+            .device
+            .create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None,
+                layout: None,
+                module: &shader,
+                entry_point: None,
+                compilation_options: Default::default(),
+                cache: None,
+            });
+        let mut a: Vec<f32> = (0..64).map(|i| i as f32 * 0.5 - 7.0).collect();
+        a[9] = f32::INFINITY;
+        let b: Vec<f32> = (0..64).map(|i| (i % 5) as f32 + 0.25).collect();
+        let expected: Vec<u32> = a
+            .iter()
+            .zip(&b)
+            .map(|(a, b)| a + b)
+            .chain(a.iter().zip(&b).map(|(a, b)| a - b))
+            .chain(a.iter().map(|a| a * 2.0))
+            .chain(b.iter().map(|b| 0.5 * b))
+            .map(f32::to_bits)
+            .collect();
+        let src = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&[a, b].concat()),
+                usage: wgpu::BufferUsages::STORAGE,
+            });
+        let dst = ctx
+            .device
+            .create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                label: None,
+                contents: bytemuck::cast_slice(&[-1.0f32; 256]),
+                usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            });
+        let bind_group = ctx.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &pipeline.get_bind_group_layout(0),
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: src.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: dst.as_entire_binding(),
+                },
+            ],
+        });
+        let mut encoder = ctx.device.create_command_encoder(&Default::default());
+        {
+            let mut pass = encoder.begin_compute_pass(&Default::default());
+            pass.set_pipeline(&pipeline);
+            pass.set_bind_group(0, &bind_group, &[]);
+            pass.dispatch_workgroups(1, 1, 1);
+        }
+        ctx.queue.submit([encoder.finish()]);
+        let (send, receive) = std::sync::mpsc::channel();
+        wgpu::util::DownloadBuffer::read_buffer(
+            &ctx.device,
+            &ctx.queue,
+            &dst.slice(..),
+            move |result| {
+                let data = result.unwrap();
+                send.send(bytemuck::cast_slice::<_, u32>(&data).to_vec())
+                    .unwrap();
+            },
+        );
+        ctx.async_poll(wgpu::PollType::wait_indefinitely())
+            .await
+            .unwrap();
+        assert_eq!(receive.try_recv().unwrap(), expected);
     });

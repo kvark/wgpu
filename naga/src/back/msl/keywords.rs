@@ -363,6 +363,9 @@ const RESERVED: &[&str] = &[
     super::writer::EXTERNAL_TEXTURE_WRAPPER_STRUCT,
     super::writer::COOPERATIVE_LOAD_FUNCTION,
     super::writer::COOPERATIVE_MULTIPLY_ADD_FUNCTION,
+    super::writer::COOPERATIVE_ADD_FUNCTION,
+    super::writer::COOPERATIVE_SUBTRACT_FUNCTION,
+    super::writer::COOPERATIVE_SCALE_FUNCTION,
 ];
 
 // The set of concrete integer dot product function variants.
